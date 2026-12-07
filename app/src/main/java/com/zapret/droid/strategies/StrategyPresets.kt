@@ -2,6 +2,17 @@ package com.zapret.droid.strategies
 
 object StrategyPresets {
 
+    // Diagnostic mode: every IPv4 TCP/UDP packet is proxied without DPI tricks.
+    val PASSTHROUGH = Strategy(
+        id = "passthrough",
+        name = "Проверка интернета (без обхода)",
+        description = "Диагностика VPN: обычный интернет, без DPI-стратегий",
+        tcpPorts = emptyList(),
+        udpPorts = emptyList(),
+        dpiDesync = emptyList(),
+        telegramEnabled = false
+    )
+
     val GENERAL = Strategy(
         id = "general",
         name = "General",
@@ -215,7 +226,7 @@ object StrategyPresets {
     )
 
     val ALL: List<Strategy> = listOf(
-        GENERAL,
+        PASSTHROUGH, GENERAL,
         ALT1, ALT2, ALT3, ALT4, ALT5,
         ALT6, ALT7, ALT8, ALT9, ALT10,
         ALT11, ALT12,

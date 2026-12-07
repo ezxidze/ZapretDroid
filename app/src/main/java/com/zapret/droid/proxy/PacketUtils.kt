@@ -5,6 +5,34 @@ import java.nio.ByteBuffer
 
 object PacketUtils {
 
+    /** TUN packets are untrusted bytes: check IPv4 bounds before accessing ports. */
+    fun isValidIpv4Packet(buf: ByteArray): Boolean {
+        if (buf.size < 20 || parseIpVersion(buf) != 4) return false
+        val headerLength = parseIpHeaderLen(buf)
+        if (headerLength < 20 || headerLength > buf.size) return false
+        val totalLength = ((buf[2].toInt() and 0xFF) shl 8) or
+            (buf[3].toInt() and 0xFF)
+        if (totalLength < headerLength || totalLength > buf.size) return false
+        // The JVM proxy does not reassemble IPv4 fragments. Never parse an
+        // arbitrary offset inside a fragment as a TCP/UDP header.
+        val fragmentField = ((buf[6].toInt() and 0xFF) shl 8) or
+            (buf[7].toInt() and 0xFF)
+        if (fragmentField and 0x3FFF != 0) return false
+        return when (parseIpProtocol(buf)) {
+            6 -> totalLength >= headerLength + 20 &&
+                ((buf[headerLength + 12].toInt() and 0xF0) shr 4) * 4 >= 20 &&
+                totalLength >= headerLength +
+                    ((buf[headerLength + 12].toInt() and 0xF0) shr 4) * 4
+            17 -> totalLength >= headerLength + 8 &&
+                (((buf[headerLength + 4].toInt() and 0xFF) shl 8) or
+                    (buf[headerLength + 5].toInt() and 0xFF)) in 8..(totalLength - headerLength)
+            else -> true
+        }
+    }
+
+    fun ipTotalLength(buf: ByteArray): Int =
+        ((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)
+
     fun parseIpVersion(buf: ByteArray): Int = (buf[0].toInt() and 0xFF) shr 4
 
     fun parseIpProtocol(buf: ByteArray): Int = buf[9].toInt() and 0xFF
@@ -48,8 +76,12 @@ object PacketUtils {
     fun parseUdpDstPort(buf: ByteArray, ipHL: Int): Int =
         ((buf[ipHL + 2].toInt() and 0xFF) shl 8) or (buf[ipHL + 3].toInt() and 0xFF)
 
-    fun parseUdpPayload(buf: ByteArray, ipHL: Int): ByteArray =
-        buf.copyOfRange(ipHL + 8, buf.size)
+    fun parseUdpPayload(buf: ByteArray, ipHL: Int): ByteArray {
+        val udpLength = ((buf[ipHL + 4].toInt() and 0xFF) shl 8) or
+            (buf[ipHL + 5].toInt() and 0xFF)
+        val limit = minOf(buf.size, ipHL + udpLength)
+        return buf.copyOfRange(ipHL + 8, limit)
+    }
 
     fun buildIpTcpPacket(
         srcIp: ByteArray,

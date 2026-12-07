@@ -142,6 +142,7 @@ class MainActivity : AppCompatActivity() {
         }
         startForegroundService(intent)
         updateStatusUi()
+        btnToggle.postDelayed({ updateStatusUi() }, 400L)
     }
 
     private fun stopVpnService() {
@@ -150,6 +151,7 @@ class MainActivity : AppCompatActivity() {
         }
         startService(intent)
         updateStatusUi()
+        btnToggle.postDelayed({ updateStatusUi() }, 400L)
     }
 
     private fun updateStatusUi() {

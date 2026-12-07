@@ -3,13 +3,23 @@ package com.zapret.droid.proxy
 import android.net.VpnService
 import com.zapret.droid.strategies.Strategy
 import kotlinx.coroutines.*
-import java.io.*
-import java.net.*
-import java.nio.ByteBuffer
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ThreadLocalRandom
 
-// Handles TCP connections intercepted from the TUN interface.
-// Each connection is proxied to the real destination with DPI bypass applied.
+/**
+ * Minimal TCP-to-socket bridge for Android VpnService.
+ *
+ * The original version discarded non-strategy ports, emitted 16 KiB IP frames
+ * despite MTU 1500, and wrote forged TLS bytes into real connections.
+ * This implementation forwards all TCP ports, sends MTU-sized responses, and
+ * waits for client ACKs before advancing to the next response window.
+ * This is still a small user-space TCP bridge, NOT a production TCP stack.
+ */
 class TcpProxyHandler(
     private val vpnService: VpnService,
     private val strategy: Strategy,
@@ -17,24 +27,36 @@ class TcpProxyHandler(
 ) {
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val activeConnections = ConcurrentHashMap<ConnectionKey, TcpSession>()
+    private val connecting = ConcurrentHashMap.newKeySet<ConnectionKey>()
 
-    data class TcpSession(
+    companion object {
+        private const val SEQ_MASK = 0xFFFFFFFFL
+        private const val MAX_SEGMENT = 1200   // under IPv4 MTU 1500 including headers
+        private const val RESPONSE_WINDOW = 7200
+        private const val ACK_TIMEOUT_MS = 1200L
+        private const val ACK_RETRIES = 4
+    }
+
+    private class TcpSession(
         val key: ConnectionKey,
-        var clientSeq: Long,
-        var serverSeq: Long,
-        var state: State,
-        val realSocket: Socket? = null,
-        val job: Job? = null
-    )
-
-    enum class State { SYN_RECEIVED, ESTABLISHED, CLOSING, CLOSED }
-
-    // Called by TunProxy when a TCP packet arrives from the TUN device
-    // Returns packets to write back to TUN (responses to client)
-    fun handlePacket(
-        buf: ByteArray,
-        writeTun: (ByteArray) -> Unit
+        @Volatile var clientSeq: Long,
+        @Volatile var serverSeq: Long,
+        val serverIsn: Long,
+        val realSocket: Socket
     ) {
+        val clientWriteMutex = Mutex()
+        val acknowledgements = Channel<Long>(Channel.UNLIMITED)
+        var firstClientPayload = true
+        @Volatile var closed = false
+
+        fun close() {
+            closed = true
+            acknowledgements.close()
+            try { realSocket.close() } catch (_: Exception) {}
+        }
+    }
+
+    fun handlePacket(buf: ByteArray, writeTun: (ByteArray) -> Unit) {
         val ipHL = PacketUtils.parseIpHeaderLen(buf)
         val srcIp = PacketUtils.parseIpSrc(buf)
         val dstIp = PacketUtils.parseIpDst(buf)
@@ -44,131 +66,113 @@ class TcpProxyHandler(
         val ack = PacketUtils.parseTcpAck(buf, ipHL)
         val flags = PacketUtils.parseTcpFlags(buf, ipHL)
         val payload = PacketUtils.parseTcpPayload(buf, ipHL)
-
         val key = ConnectionKey(
             PacketUtils.bytesToIp(srcIp), srcPort,
-            PacketUtils.bytesToIp(dstIp), dstPort,
-            6
+            PacketUtils.bytesToIp(dstIp), dstPort, 6
         )
 
-        when {
-            flags and PacketUtils.FLAG_SYN != 0 && flags and PacketUtils.FLAG_ACK == 0 -> {
-                // SYN: new connection
-                handleSyn(key, seq, srcIp, dstIp, srcPort, dstPort, writeTun)
+        if (flags and PacketUtils.FLAG_RST != 0) {
+            activeConnections.remove(key)?.close()
+            return
+        }
+        if (flags and PacketUtils.FLAG_SYN != 0 && flags and PacketUtils.FLAG_ACK == 0) {
+            val existing = activeConnections[key]
+            if (existing != null) {
+                // Client retransmitted SYN while waiting for SYN-ACK.
+                sendTcp(writeTun, dstIp, srcIp, dstPort, srcPort,
+                    existing.serverIsn, existing.clientSeq,
+                    PacketUtils.FLAG_SYN or PacketUtils.FLAG_ACK)
+            } else if (connecting.add(key)) {
+                scope.launch {
+                    try { handleSyn(key, seq, srcIp, dstIp, srcPort, dstPort, writeTun) }
+                    finally { connecting.remove(key) }
+                }
             }
+            return
+        }
 
-            flags and PacketUtils.FLAG_ACK != 0 && payload.isNotEmpty() -> {
-                // Data packet
-                activeConnections[key]?.let { session ->
-                    if (session.state == State.ESTABLISHED) {
-                        session.realSocket?.let { sock ->
-                            scope.launch {
-                                try {
-                                    val bypass = DpiBypass(strategy)
-                                    if (session.clientSeq == seq) {
-                                        // First data (TLS ClientHello)
-                                        bypass.applyOnConnect(sock, payload, sock.getOutputStream())
-                                    } else {
-                                        sock.getOutputStream().write(payload)
-                                        sock.getOutputStream().flush()
-                                    }
-                                    session.clientSeq = (seq + payload.size) and 0xFFFFFFFFL
-                                    // Send ACK back to client
-                                    val ackPkt = PacketUtils.buildIpTcpPacket(
-                                        srcIp = dstIp, dstIp = srcIp,
-                                        srcPort = dstPort, dstPort = srcPort,
-                                        seq = session.serverSeq,
-                                        ack = session.clientSeq,
-                                        flags = PacketUtils.FLAG_ACK
-                                    )
-                                    writeTun(ackPkt)
-                                } catch (e: Exception) {
-                                    onLog("TCP data error ${key.dstIp}:${key.dstPort} - ${e.message}")
+        val session = activeConnections[key] ?: return
+        if (flags and PacketUtils.FLAG_ACK != 0) {
+            session.acknowledgements.trySend(ack)
+        }
+        if (payload.isNotEmpty() || flags and PacketUtils.FLAG_FIN != 0) {
+            scope.launch {
+                session.clientWriteMutex.withLock {
+                    if (session.closed) return@withLock
+                    val alreadyReceived = ((session.clientSeq - seq) and SEQ_MASK)
+                    val isInOrder = alreadyReceived == 0L
+                    val isOverlap = alreadyReceived > 0L && alreadyReceived < payload.size.toLong()
+                    if (isInOrder || isOverlap) {
+                        val missing = if (isOverlap) {
+                            payload.copyOfRange(alreadyReceived.toInt(), payload.size)
+                        } else payload
+                        if (missing.isNotEmpty()) {
+                            try {
+                                val out = session.realSocket.getOutputStream()
+                                if (session.firstClientPayload && TrafficPolicy.applyTcpBypass(strategy, dstPort)) {
+                                    session.firstClientPayload = false
+                                    DpiBypass(strategy).applyOnConnect(session.realSocket, missing, out)
+                                } else {
+                                    session.firstClientPayload = false
+                                    out.write(missing)
+                                    out.flush()
                                 }
+                                session.clientSeq = ((session.clientSeq + missing.size) and SEQ_MASK)
+                            } catch (e: Exception) {
+                                onLog("TCP upstream write failed ${key.dstIp}:${key.dstPort}: ${e.message}")
+                                closeSession(key)
+                                return@withLock
                             }
                         }
                     }
-                }
-            }
-
-            flags and PacketUtils.FLAG_FIN != 0 -> {
-                activeConnections.remove(key)?.let { session ->
-                    scope.launch {
-                        try {
-                            session.realSocket?.close()
-                        } catch (_: Exception) {}
+                    val consumedFin = flags and PacketUtils.FLAG_FIN != 0 &&
+                        ((seq + payload.size) and SEQ_MASK) == session.clientSeq
+                    if (consumedFin) {
+                        session.clientSeq = ((session.clientSeq + 1) and SEQ_MASK)
                     }
-                    val finAck = PacketUtils.buildIpTcpPacket(
-                        srcIp = dstIp, dstIp = srcIp,
-                        srcPort = dstPort, dstPort = srcPort,
-                        seq = session.serverSeq,
-                        ack = (seq + 1) and 0xFFFFFFFFL,
-                        flags = PacketUtils.FLAG_FIN or PacketUtils.FLAG_ACK
-                    )
-                    writeTun(finAck)
-                }
-            }
-
-            flags and PacketUtils.FLAG_RST != 0 -> {
-                activeConnections.remove(key)?.let { session ->
-                    scope.launch { try { session.realSocket?.close() } catch (_: Exception) {} }
+                    sendTcp(writeTun, dstIp, srcIp, dstPort, srcPort,
+                        session.serverSeq, session.clientSeq, PacketUtils.FLAG_ACK)
+                    if (consumedFin) {
+                        try { session.realSocket.shutdownOutput() } catch (_: Exception) {}
+                    }
                 }
             }
         }
     }
 
-    private fun handleSyn(
+    private suspend fun handleSyn(
         key: ConnectionKey,
-        clientSeq: Long,
+        clientIsn: Long,
         srcIp: ByteArray,
         dstIp: ByteArray,
         srcPort: Int,
         dstPort: Int,
         writeTun: (ByteArray) -> Unit
     ) {
-        scope.launch {
-            try {
-                val realSocket = Socket()
-                vpnService.protect(realSocket)
-                realSocket.tcpNoDelay = true
-                realSocket.connect(InetSocketAddress(key.dstIp, key.dstPort), 10_000)
-
-                val serverIsn = (Math.random() * 0xFFFFFFFFL).toLong()
-                val session = TcpSession(
-                    key = key,
-                    clientSeq = (clientSeq + 1) and 0xFFFFFFFFL,
-                    serverSeq = (serverIsn + 1) and 0xFFFFFFFFL,
-                    state = State.ESTABLISHED,
-                    realSocket = realSocket
-                )
-                activeConnections[key] = session
-
-                // Send SYN-ACK to client
-                val synAck = PacketUtils.buildIpTcpPacket(
-                    srcIp = dstIp, dstIp = srcIp,
-                    srcPort = dstPort, dstPort = srcPort,
-                    seq = serverIsn,
-                    ack = (clientSeq + 1) and 0xFFFFFFFFL,
-                    flags = PacketUtils.FLAG_SYN or PacketUtils.FLAG_ACK,
-                    windowSize = 65535
-                )
-                writeTun(synAck)
-
-                // Start reading from real server and forwarding to TUN client
-                launch {
-                    forwardServerToClient(session, srcIp, dstIp, srcPort, dstPort, writeTun)
-                }
-            } catch (e: Exception) {
-                onLog("Connect failed to ${key.dstIp}:${key.dstPort} - ${e.message}")
-                // Send RST to client
-                val rst = PacketUtils.buildIpTcpPacket(
-                    srcIp = dstIp, dstIp = srcIp,
-                    srcPort = dstPort, dstPort = srcPort,
-                    seq = 0, ack = (clientSeq + 1) and 0xFFFFFFFFL,
-                    flags = PacketUtils.FLAG_RST or PacketUtils.FLAG_ACK
-                )
-                writeTun(rst)
+        val socket = Socket()
+        try {
+            if (!vpnService.protect(socket)) {
+                throw IllegalStateException("VpnService.protect(TCP) returned false")
             }
+            socket.tcpNoDelay = true
+            socket.connect(InetSocketAddress(key.dstIp, key.dstPort), 8_000)
+            val serverIsn = ThreadLocalRandom.current().nextLong(SEQ_MASK + 1)
+            val session = TcpSession(
+                key, (clientIsn + 1) and SEQ_MASK,
+                (serverIsn + 1) and SEQ_MASK, serverIsn, socket
+            )
+            activeConnections[key] = session
+            sendTcp(writeTun, dstIp, srcIp, dstPort, srcPort,
+                serverIsn, session.clientSeq, PacketUtils.FLAG_SYN or PacketUtils.FLAG_ACK)
+            forwardServerToClient(session, srcIp, dstIp, srcPort, dstPort, writeTun)
+        } catch (e: Exception) {
+            if (scope.isActive) onLog("TCP connect failed ${key.dstIp}:${key.dstPort}: ${e.message}")
+            sendTcp(writeTun, dstIp, srcIp, dstPort, srcPort,
+                0L, (clientIsn + 1) and SEQ_MASK,
+                PacketUtils.FLAG_RST or PacketUtils.FLAG_ACK)
+        } finally {
+            activeConnections.remove(key)?.close()
+            try { socket.close() } catch (_: Exception) {}
         }
     }
 
@@ -180,46 +184,71 @@ class TcpProxyHandler(
         dstPort: Int,
         writeTun: (ByteArray) -> Unit
     ) {
-        val sock = session.realSocket ?: return
-        val bufArray = ByteArray(16384)
-        val input = sock.getInputStream()
-        try {
-            while (true) {
-                val n = withContext(Dispatchers.IO) { input.read(bufArray) }
-                if (n < 0) break
-                val data = bufArray.copyOf(n)
-
-                val dataPkt = PacketUtils.buildIpTcpPacket(
-                    srcIp = dstIp, dstIp = srcIp,
-                    srcPort = dstPort, dstPort = srcPort,
-                    seq = session.serverSeq,
-                    ack = session.clientSeq,
-                    flags = PacketUtils.FLAG_PSH or PacketUtils.FLAG_ACK,
-                    payload = data
-                )
-                session.serverSeq = (session.serverSeq + n) and 0xFFFFFFFFL
-                writeTun(dataPkt)
+        val input = session.realSocket.getInputStream()
+        val buffer = ByteArray(RESPONSE_WINDOW)
+        while (scope.isActive && !session.closed) {
+            val size = try { input.read(buffer) } catch (_: Exception) { break }
+            if (size < 0) break
+            if (size == 0) continue
+            val initialSeq = session.serverSeq
+            val expectedAck = ((initialSeq + size) and SEQ_MASK)
+            var acknowledged = false
+            repeat(ACK_RETRIES) {
+                if (acknowledged || session.closed) return@repeat
+                var offset = 0
+                while (offset < size && !session.closed) {
+                    val chunkLen = minOf(MAX_SEGMENT, size - offset)
+                    sendTcp(writeTun, dstIp, srcIp, dstPort, srcPort,
+                        (initialSeq + offset) and SEQ_MASK,
+                        session.clientSeq,
+                        PacketUtils.FLAG_PSH or PacketUtils.FLAG_ACK,
+                        buffer.copyOfRange(offset, offset + chunkLen))
+                    offset += chunkLen
+                }
+                session.serverSeq = expectedAck
+                val deadline = System.currentTimeMillis() + ACK_TIMEOUT_MS
+                while (!acknowledged && !session.closed) {
+                    val remaining = deadline - System.currentTimeMillis()
+                    if (remaining <= 0L) break
+                    val ack = withTimeoutOrNull(remaining) {
+                        session.acknowledgements.receiveCatching().getOrNull()
+                    } ?: break
+                    // modulo-2^32 comparison; an old handshake ACK cannot match.
+                    acknowledged = ((ack - expectedAck) and SEQ_MASK) < 0x80000000L
+                }
             }
-        } catch (_: Exception) {}
+            if (!acknowledged) {
+                onLog("TCP response ACK timeout ${session.key.dstIp}:${session.key.dstPort}")
+                return
+            }
+        }
+        if (!session.closed) {
+            sendTcp(writeTun, dstIp, srcIp, dstPort, srcPort,
+                session.serverSeq, session.clientSeq,
+                PacketUtils.FLAG_FIN or PacketUtils.FLAG_ACK)
+        }
+    }
 
-        // Send FIN to client
-        activeConnections.remove(session.key)
-        val finPkt = PacketUtils.buildIpTcpPacket(
-            srcIp = dstIp, dstIp = srcIp,
-            srcPort = dstPort, dstPort = srcPort,
-            seq = session.serverSeq,
-            ack = session.clientSeq,
-            flags = PacketUtils.FLAG_FIN or PacketUtils.FLAG_ACK
-        )
-        writeTun(finPkt)
-        try { sock.close() } catch (_: Exception) {}
+    private fun sendTcp(
+        writeTun: (ByteArray) -> Unit,
+        srcIp: ByteArray, dstIp: ByteArray,
+        srcPort: Int, dstPort: Int,
+        seq: Long, ack: Long, flags: Int,
+        data: ByteArray = ByteArray(0)
+    ) {
+        writeTun(PacketUtils.buildIpTcpPacket(
+            srcIp, dstIp, srcPort, dstPort, seq, ack, flags, payload = data
+        ))
+    }
+
+    private fun closeSession(key: ConnectionKey) {
+        activeConnections.remove(key)?.close()
     }
 
     fun shutdown() {
         scope.cancel()
-        activeConnections.values.forEach {
-            try { it.realSocket?.close() } catch (_: Exception) {}
-        }
+        activeConnections.values.forEach { it.close() }
         activeConnections.clear()
+        connecting.clear()
     }
 }

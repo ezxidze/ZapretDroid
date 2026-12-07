@@ -21,7 +21,7 @@ class UdpProxyHandler(
     )
 
     private val sessions = ConcurrentHashMap<ConnectionKey, UdpSession>()
-    private val SESSION_TIMEOUT_MS = 30_000L
+    private val sessionTimeoutMs = 30_000L
 
     fun handlePacket(buf: ByteArray, writeTun: (ByteArray) -> Unit) {
         val ipHL = PacketUtils.parseIpHeaderLen(buf)
@@ -30,30 +30,33 @@ class UdpProxyHandler(
         val srcPort = PacketUtils.parseUdpSrcPort(buf, ipHL)
         val dstPort = PacketUtils.parseUdpDstPort(buf, ipHL)
         val payload = PacketUtils.parseUdpPayload(buf, ipHL)
-
         val key = ConnectionKey(
             PacketUtils.bytesToIp(srcIp), srcPort,
-            PacketUtils.bytesToIp(dstIp), dstPort,
-            17
+            PacketUtils.bytesToIp(dstIp), dstPort, 17
         )
 
-        val session = sessions.getOrPut(key) {
-            createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun)
+        val session = try {
+            sessions.getOrPut(key) {
+                createSession(key, srcIp, dstIp, srcPort, dstPort, writeTun)
+            }
+        } catch (e: Exception) {
+            onLog("UDP socket error ${key.dstIp}:${key.dstPort}: ${e.message}")
+            return
         }
         session.lastActivity = System.currentTimeMillis()
 
-        scope.launch {
-            try {
-                val bypass = DpiBypass(strategy)
-                bypass.applyOnUdpSend(
-                    session.socket,
-                    InetSocketAddress(key.dstIp, key.dstPort),
-                    payload
-                )
-            } catch (e: Exception) {
-                onLog("UDP send error ${key.dstIp}:${key.dstPort} - ${e.message}")
-                sessions.remove(key)
+        // Preserve request order (DNS replies can otherwise overtake retries).
+        try {
+            val dst = InetSocketAddress(InetAddress.getByAddress(dstIp), dstPort)
+            if (TrafficPolicy.applyUdpBypass(strategy, dstPort)) {
+                DpiBypass(strategy).applyOnUdpSend(session.socket, dst, payload)
+            } else {
+                session.socket.send(DatagramPacket(payload, payload.size, dst))
             }
+        } catch (e: Exception) {
+            onLog("UDP send error ${key.dstIp}:${key.dstPort}: ${e.message}")
+            sessions.remove(key)
+            session.socket.close()
         }
     }
 
@@ -66,35 +69,43 @@ class UdpProxyHandler(
         writeTun: (ByteArray) -> Unit
     ): UdpSession {
         val sock = DatagramSocket()
-        vpnService.protect(sock)
+        if (!vpnService.protect(sock)) {
+            sock.close()
+            throw IllegalStateException("VpnService.protect(UDP) returned false")
+        }
+        sock.soTimeout = 2_000
 
         val job = scope.launch {
-            val buf = ByteArray(65507)
-            while (isActive) {
+            val buffer = ByteArray(65507)
+            while (isActive && !sock.isClosed) {
                 try {
-                    val pkt = DatagramPacket(buf, buf.size)
-                    withContext(Dispatchers.IO) { sock.receive(pkt) }
-                    val data = pkt.data.copyOf(pkt.length)
-
-                    val respPkt = PacketUtils.buildIpUdpPacket(
+                    val pkt = DatagramPacket(buffer, buffer.size)
+                    sock.receive(pkt)
+                    val response = PacketUtils.buildIpUdpPacket(
                         srcIp = dstIp, dstIp = srcIp,
                         srcPort = dstPort, dstPort = srcPort,
-                        payload = data
+                        payload = pkt.data.copyOfRange(pkt.offset, pkt.offset + pkt.length)
                     )
-                    writeTun(respPkt)
-                } catch (_: Exception) { break }
+                    writeTun(response)
+                } catch (_: SocketTimeoutException) {
+                    // Check coroutine cancellation periodically.
+                } catch (e: Exception) {
+                    if (isActive && !sock.isClosed) {
+                        onLog("UDP receive error ${key.dstIp}:${key.dstPort}: ${e.message}")
+                    }
+                    break
+                }
             }
         }
-
-        return UdpSession(key, sock, job = job).also { sessions[key] = it }
+        return UdpSession(key, sock, job = job)
     }
 
     fun cleanup() {
         val now = System.currentTimeMillis()
         sessions.entries.removeIf { (_, session) ->
-            if (now - session.lastActivity > SESSION_TIMEOUT_MS) {
+            if (now - session.lastActivity > sessionTimeoutMs) {
                 session.job?.cancel()
-                try { session.socket.close() } catch (_: Exception) {}
+                session.socket.close()
                 true
             } else false
         }
@@ -104,7 +115,7 @@ class UdpProxyHandler(
         scope.cancel()
         sessions.values.forEach {
             it.job?.cancel()
-            try { it.socket.close() } catch (_: Exception) {}
+            it.socket.close()
         }
         sessions.clear()
     }

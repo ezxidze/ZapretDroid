@@ -5,6 +5,8 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Intent
+import android.content.Context
+import android.net.ConnectivityManager
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -17,6 +19,8 @@ import com.zapret.droid.strategies.StrategyPresets
 import kotlinx.coroutines.*
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.util.concurrent.atomic.AtomicLong
+import java.net.Inet4Address
 
 class ZapretVpnService : VpnService() {
 
@@ -28,17 +32,19 @@ class ZapretVpnService : VpnService() {
         private const val CHANNEL_ID = "zapret_vpn"
         private const val NOTIFICATION_ID = 1
 
-        var isRunning = false
+        @Volatile var isRunning = false
             private set
-        var currentStrategyId: String = ""
+        @Volatile var currentStrategyId: String = ""
             private set
 
         val logBuffer = ArrayDeque<String>(500)
         var onLogUpdate: ((String) -> Unit)? = null
 
         fun log(msg: String) {
-            logBuffer.addLast(msg)
-            if (logBuffer.size > 500) logBuffer.removeFirst()
+            synchronized(logBuffer) {
+                logBuffer.add(msg)
+                if (logBuffer.size > 500) logBuffer.removeFirst()
+            }
             onLogUpdate?.invoke(msg)
         }
     }
@@ -50,6 +56,11 @@ class ZapretVpnService : VpnService() {
     private var tunnelJob: Job? = null
     private var cleanupJob: Job? = null
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    private val packetsIn = AtomicLong()
+    private val packetsOut = AtomicLong()
+    private val packetsTcp = AtomicLong()
+    private val packetsUdp = AtomicLong()
+    private val packetsDropped = AtomicLong()
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
@@ -68,18 +79,40 @@ class ZapretVpnService : VpnService() {
     }
 
     private fun startVpn(strategy: Strategy, telegramEnabled: Boolean) {
+        if (isRunning) {
+            log("VPN already running, stop before selecting a new strategy")
+            return
+        }
         DomainLists.load(this)
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, buildNotification(strategy.name))
 
+        // Preserve the currently working Wi-Fi/mobile DNS if possible.
+        // Hardcoding 1.1.1.1 can fail on networks which block external DNS.
+        val connectivity = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        val dnsServers = try {
+            val previousNetwork = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                connectivity.activeNetwork
+            } else null
+            val properties = previousNetwork?.let { connectivity.getLinkProperties(it) }
+            properties?.dnsServers?.filterIsInstance<Inet4Address>()
+                ?.distinctBy { it.hostAddress }?.take(2).orEmpty()
+        } catch (_: Exception) { emptyList() }
         val builder = Builder()
             .setSession("ZapretDroid")
             .addAddress("10.0.0.1", 30)
-            .addDnsServer("1.1.1.1")
-            .addDnsServer("8.8.8.8")
             .addRoute("0.0.0.0", 0)
             .setMtu(1500)
-            .setBlocking(false)
+            .setBlocking(true)
+        if (dnsServers.isNotEmpty()) {
+            dnsServers.forEach { builder.addDnsServer(it) }
+        } else {
+            builder.addDnsServer("1.1.1.1")
+            builder.addDnsServer("8.8.8.8")
+        }
+        log("VPN DNS: " + if (dnsServers.isNotEmpty()) {
+            dnsServers.joinToString { it.hostAddress ?: "?" }
+        } else "1.1.1.1, 8.8.8.8 (fallback)")
 
         // Exclude our own app from VPN to prevent loops
         try { builder.addDisallowedApplication(packageName) } catch (_: Exception) {}
@@ -102,14 +135,21 @@ class ZapretVpnService : VpnService() {
         }
 
         log("ZapretDroid started — strategy: ${strategy.name}")
-        log("TCP ports: ${strategy.tcpPorts.joinToString()}")
-        log("UDP ports: ${strategy.udpPorts.joinToString()}")
+        log("Full IPv4 forwarding enabled (all TCP/UDP ports)")
+        if (strategy.id == "passthrough") {
+            log("Diagnostic mode: DPI changes disabled")
+        } else {
+            log("DPI TCP targets: ${strategy.tcpPorts.joinToString()}; " +
+                "raw fake-packet injection is not supported")
+        }
 
         tunnelJob = scope.launch { runTunnel() }
         cleanupJob = scope.launch {
             while (isActive) {
                 delay(10_000)
                 udpHandler?.cleanup()
+                log("VPN stats: in=${packetsIn.get()}, out=${packetsOut.get()}, " +
+                    "tcp=${packetsTcp.get()}, udp=${packetsUdp.get()}, dropped=${packetsDropped.get()}")
             }
         }
     }
@@ -122,61 +162,47 @@ class ZapretVpnService : VpnService() {
 
         val writeTun: (ByteArray) -> Unit = { packet ->
             try {
-                synchronized(outputStream) { outputStream.write(packet) }
+                synchronized(outputStream) {
+                    outputStream.write(packet)
+                    packetsOut.incrementAndGet()
+                }
             } catch (e: Exception) {
-                log("TUN write error: ${e.message}")
+                if (isRunning) log("TUN write error: ${e.message}")
             }
         }
 
         log("TUN tunnel running")
-        while (!tunnelJob!!.isCancelled) {
-            val n = withContext(Dispatchers.IO) {
-                try { inputStream.read(buf) } catch (_: Exception) { -1 }
-            }
-            if (n <= 0) {
-                delay(1)
-                continue
-            }
-
-            val packet = buf.copyOf(n)
-            val version = PacketUtils.parseIpVersion(packet)
-            if (version != 4) continue  // IPv6 not supported yet
-
-            val protocol = PacketUtils.parseIpProtocol(packet)
-            val ipHL = PacketUtils.parseIpHeaderLen(packet)
-            if (ipHL > n) continue
-
-            when (protocol) {
-                6 -> {  // TCP
-                    val dstPort = PacketUtils.parseTcpDstPort(packet, ipHL)
-                    if (isTargetPort(dstPort, strategy = currentStrategy())) {
-                        tcpHandler?.handlePacket(packet, writeTun)
-                    } else {
-                        // pass through unmodified (shouldn't happen since we route all traffic)
-                    }
+        try {
+            while (currentCoroutineContext().isActive && isRunning) {
+                val n = try { inputStream.read(buf) } catch (_: Exception) { break }
+                if (n <= 0) continue
+                packetsIn.incrementAndGet()
+                // Excluding our app from the VPN plus protect() keeps
+                // outgoing TCP/UDP sockets from looping back into tun0.
+                val packet = buf.copyOf(n)
+                if (!PacketUtils.isValidIpv4Packet(packet)) {
+                    packetsDropped.incrementAndGet()
+                    continue
                 }
-                17 -> {  // UDP
-                    val dstPort = PacketUtils.parseUdpDstPort(packet, ipHL)
-                    if (isUdpTargetPort(dstPort, strategy = currentStrategy())) {
-                        udpHandler?.handlePacket(packet, writeTun)
+                val ipv4Packet = packet.copyOf(PacketUtils.ipTotalLength(packet))
+                when (PacketUtils.parseIpProtocol(ipv4Packet)) {
+                    6 -> {
+                        packetsTcp.incrementAndGet()
+                        tcpHandler?.handlePacket(ipv4Packet, writeTun)
                     }
+                    17 -> {
+                        packetsUdp.incrementAndGet()
+                        udpHandler?.handlePacket(ipv4Packet, writeTun)
+                    }
+                    else -> packetsDropped.incrementAndGet()
                 }
             }
+        } catch (e: Exception) {
+            log("TUN processing failed: ${e.message}")
+        } finally {
+            log("TUN tunnel stopped")
         }
     }
-
-    private fun isTargetPort(port: Int, strategy: Strategy?): Boolean {
-        if (strategy == null) return true
-        return port in strategy.tcpPorts
-    }
-
-    private fun isUdpTargetPort(port: Int, strategy: Strategy?): Boolean {
-        if (strategy == null) return true
-        return port in strategy.udpPorts || (port in 19294..19344) || (port in 50000..50100)
-    }
-
-    private fun currentStrategy(): Strategy? =
-        StrategyPresets.ALL.find { it.id == currentStrategyId }
 
     private fun stopVpn() {
         isRunning = false
@@ -192,10 +218,15 @@ class ZapretVpnService : VpnService() {
         stopSelf()
     }
 
+    override fun onRevoke() {
+        log("VPN permission revoked")
+        stopVpn()
+    }
+
     override fun onDestroy() {
-        super.onDestroy()
         stopVpn()
         scope.cancel()
+        super.onDestroy()
     }
 
     private fun createNotificationChannel() {
